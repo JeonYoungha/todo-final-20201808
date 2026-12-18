@@ -1,0 +1,30 @@
+FROM node:22-slim AS base
+RUN npm install -g npm@latest && npm cache clean --force
+WORKDIR /usr/local/app
+FROM base AS client-base
+COPY client/package.json client/package-lock.json ./
+COPY .npmrc .
+RUN npm ci
+COPY client/.eslintrc.cjs client/index.html client/vite.config.ts ./
+COPY client/tsconfig.json client/tsconfig.app.json client/tsconfig.node.json ./
+COPY client/copy-build.js ./
+COPY client/public ./public
+COPY client/src ./src
+RUN npm run build
+
+FROM python:3.14-slim AS wheels
+COPY backend/requirements.txt /build/requirements.txt
+RUN python -m pip install --no-cache-dir --prefix=/opt/runtime -r /build/requirements.txt
+
+FROM python:3.14-slim AS final
+COPY --from=wheels /opt/runtime/ /usr/local/
+WORKDIR /usr/local/app
+RUN groupadd -g 10001 todo && useradd --uid 10001 --gid 10001 --no-create-home todo && install -d -o 10001 -g 10001 /etc/todos
+LABEL org.opencontainers.image.source="https://github.com/JeonYoungha/todo-final-20201808" student-id="20201808"
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+EXPOSE 3000
+USER 10001:10001
+HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=4 CMD ["python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/api/greeting',timeout=2).close()"]
+CMD ["python","-m","uvicorn","src.main:app","--host","0.0.0.0","--port","3000"]
+COPY --from=client-base /usr/local/app/dist ./src/static
+COPY backend/src ./src

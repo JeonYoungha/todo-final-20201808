@@ -1,0 +1,98 @@
+name: secure-build-publish
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  issues:
+    types: [opened]
+  schedule:
+    - cron: '0 0 * * 1'  # Monday 09:00 KST
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: secure-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  issue:
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Record issue title as data only
+        env:
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+        run: printf 'Issue %q\n' "$ISSUE_TITLE"
+  test:
+    if: github.event_name != 'issues'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test backend on isolated runner
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/backend:/app:ro" -w /app \
+            python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e \
+            sh -ec 'python -m pip install --no-cache-dir -r requirements.txt && python -m pytest -p no:cacheprovider'
+  publish:
+    needs: test
+    if: github.repository == 'JeonYoungha/todo-final-20201808' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      GAR_HOST: asia-northeast3-docker.pkg.dev
+      GAR_IMAGE: asia-northeast3-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GCP_AR_REPO }}/todo-gemini-agent-final
+      IMAGE: ghcr.io/jeonyoungha/todo-gemini-agent-final
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build one tested image
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --provenance=false --target final \
+            --label "org.opencontainers.image.revision=$TAG" -f Dockerfile-20201808 -t "$IMAGE:$TAG" .
+          docker tag "$IMAGE:$TAG" "$GAR_IMAGE:$TAG"
+          docker run -d --name smoke -p 127.0.0.1:3000:3000 "$IMAGE:$TAG"
+          trap 'docker stop smoke >/dev/null' EXIT
+          curl -fsS --retry 15 --retry-delay 2 --retry-connrefused http://127.0.0.1:3000/api/greeting
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+      - name: Authenticate only for publishing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf '%s' "$ACCESS_TOKEN" | docker login "$GAR_HOST" -u oauth2accesstoken --password-stdin
+      - name: Publish both commit tags and compare digests
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$TAG" | tee "$RUNNER_TEMP/gh.log"
+          docker push "$GAR_IMAGE:$TAG" | tee "$RUNNER_TEMP/ar.log"
+          gh_digest=$(awk '/digest: sha256:/{print $3}' "$RUNNER_TEMP/gh.log" | tail -1)
+          ar_digest=$(awk '/digest: sha256:/{print $3}' "$RUNNER_TEMP/ar.log" | tail -1)
+          [[ "$gh_digest" =~ ^sha256:[a-f0-9]{64}$ && "$gh_digest" == "$ar_digest" ]]
+          echo "image digest = $ar_digest"
+      - name: Clear registry sessions
+        if: always()
+        run: |
+          docker logout ghcr.io
+          docker logout "$GAR_HOST"
